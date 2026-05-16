@@ -166,6 +166,17 @@ if (existsSync(pathDir)) {
 const updatedPath = getUpdatedPath(additionalDirs);
 
 const env = { ...process.env, PATH: updatedPath };
+try {
+  const workerd = require("workerd");
+  const workerdPath =
+    typeof workerd === "string" ? workerd : (workerd.default ?? null);
+  if (workerdPath && existsSync(workerdPath) && !env.CODEX_WORKERD_PATH) {
+    env.CODEX_WORKERD_PATH = workerdPath;
+  }
+} catch {
+  // The Rust binary will surface a targeted error if code mode is used without
+  // a packaged or configured workerd binary.
+}
 const packageManagerEnvVar =
   detectPackageManager() === "bun"
     ? "CODEX_MANAGED_BY_BUN"

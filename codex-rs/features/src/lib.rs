@@ -82,7 +82,7 @@ pub enum Feature {
     CodexHooks,
 
     // Experimental
-    /// Enable JavaScript code mode backed by the in-process V8 runtime.
+    /// Enable JavaScript code mode backed by workerd.
     CodeMode,
     /// Restrict model-visible tools to code mode entrypoints (`exec`, `wait`).
     CodeModeOnly,

@@ -358,7 +358,7 @@ struct SessionControlContext {
     runtime_tx: std::sync::mpsc::Sender<RuntimeCommand>,
     runtime_control_tx: std::sync::mpsc::Sender<RuntimeControlCommand>,
     pending_mode: PendingRuntimeMode,
-    runtime_terminate_handle: v8::IsolateHandle,
+    runtime_terminate_handle: crate::runtime::RuntimeTerminator,
 }
 
 fn missing_cell_response(cell_id: String) -> RuntimeResponse {
@@ -789,7 +789,7 @@ mod tests {
         let service = CodeModeService::new();
 
         let response = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             service.execute_to_pending(ExecuteRequest {
                 source: r#"text("before"); await new Promise(() => {});"#.to_string(),
                 yield_time_ms: Some(60_000),
@@ -827,6 +827,76 @@ mod tests {
                 content_items: Vec::new(),
             })
         );
+    }
+
+    #[tokio::test]
+    async fn same_session_can_run_multiple_distinct_dynamic_workers() {
+        let service = CodeModeService::new();
+
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.execute_to_pending(ExecuteRequest {
+                source: r#"text("first"); await new Promise(() => {});"#.to_string(),
+                yield_time_ms: Some(60_000),
+                ..execute_request("")
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.execute_to_pending(ExecuteRequest {
+                cell_id: "2".to_string(),
+                source: r#"text("second"); await new Promise(() => {});"#.to_string(),
+                yield_time_ms: Some(60_000),
+                ..execute_request("")
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            first,
+            ExecuteToPendingOutcome::Pending {
+                cell_id: "1".to_string(),
+                content_items: vec![FunctionCallOutputContentItem::InputText {
+                    text: "first".to_string(),
+                }],
+                pending_tool_call_ids: Vec::new(),
+            }
+        );
+        assert_eq!(
+            second,
+            ExecuteToPendingOutcome::Pending {
+                cell_id: "2".to_string(),
+                content_items: vec![FunctionCallOutputContentItem::InputText {
+                    text: "second".to_string(),
+                }],
+                pending_tool_call_ids: Vec::new(),
+            }
+        );
+
+        for cell_id in ["1", "2"] {
+            let termination = service
+                .wait(WaitRequest {
+                    cell_id: cell_id.to_string(),
+                    yield_time_ms: 1,
+                    terminate: true,
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(
+                termination,
+                WaitOutcome::LiveCell(RuntimeResponse::Terminated {
+                    cell_id: cell_id.to_string(),
+                    content_items: Vec::new(),
+                })
+            );
+        }
     }
 
     #[tokio::test]
@@ -936,7 +1006,7 @@ await Promise.all([
             .unwrap();
 
         let resumed_response = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             service.wait_to_pending(WaitToPendingRequest {
                 cell_id: "1".to_string(),
             }),
@@ -1013,7 +1083,7 @@ await new Promise(() => {});
             .unwrap();
 
         let resumed_response = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             service.wait_to_pending(WaitToPendingRequest {
                 cell_id: "1".to_string(),
             }),
@@ -1091,7 +1161,7 @@ text("done");
             .unwrap();
 
         let resumed_response = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             service.wait_to_pending(WaitToPendingRequest {
                 cell_id: "1".to_string(),
             }),
@@ -1116,7 +1186,7 @@ text("done");
     }
 
     #[tokio::test]
-    async fn v8_console_is_not_exposed_on_global_this() {
+    async fn workerd_console_is_not_exposed_on_global_this() {
         let service = CodeModeService::new();
 
         let response = service
@@ -1134,6 +1204,40 @@ text("done");
                 cell_id: "1".to_string(),
                 content_items: vec![FunctionCallOutputContentItem::InputText {
                     text: "false".to_string(),
+                }],
+                stored_values: HashMap::new(),
+                error_text: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn workerd_fetch_network_access_is_not_available() {
+        let service = CodeModeService::new();
+
+        let response = service
+            .execute(ExecuteRequest {
+                source: r#"
+try {
+  await fetch("https://example.com");
+  text("reachable");
+} catch {
+  text("blocked");
+}
+"#
+                .to_string(),
+                yield_time_ms: None,
+                ..execute_request("")
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            response,
+            RuntimeResponse::Result {
+                cell_id: "1".to_string(),
+                content_items: vec![FunctionCallOutputContentItem::InputText {
+                    text: "blocked".to_string(),
                 }],
                 stored_values: HashMap::new(),
                 error_text: None,

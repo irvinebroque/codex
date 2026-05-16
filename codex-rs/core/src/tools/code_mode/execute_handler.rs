@@ -44,7 +44,7 @@ impl CodeModeExecuteHandler {
             .code_mode_service
             .stored_values()
             .await;
-        // Allocate before starting V8 so the trace can create the parent
+        // Allocate before starting workerd so the trace can create the parent
         // CodeCell before model-authored JavaScript issues nested tool calls.
         let runtime_cell_id = exec.session.services.code_mode_service.allocate_cell_id();
         let code_cell_trace = exec
