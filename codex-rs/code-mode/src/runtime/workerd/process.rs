@@ -42,6 +42,7 @@ fn spawn_workerd(workerd: &WorkerdCommand, temp_dir: &Path, port: u16) -> Result
     command
         .args(&workerd.prefix_args)
         .arg("serve")
+        .arg("--experimental")
         .arg(temp_dir.join("config.capnp"))
         .arg("--socket-addr")
         .arg(format!("http=127.0.0.1:{port}"))

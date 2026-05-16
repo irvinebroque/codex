@@ -830,6 +830,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn same_session_can_run_multiple_distinct_dynamic_workers() {
+        let service = CodeModeService::new();
+
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.execute_to_pending(ExecuteRequest {
+                source: r#"text("first"); await new Promise(() => {});"#.to_string(),
+                yield_time_ms: Some(60_000),
+                ..execute_request("")
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            service.execute_to_pending(ExecuteRequest {
+                cell_id: "2".to_string(),
+                source: r#"text("second"); await new Promise(() => {});"#.to_string(),
+                yield_time_ms: Some(60_000),
+                ..execute_request("")
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            first,
+            ExecuteToPendingOutcome::Pending {
+                cell_id: "1".to_string(),
+                content_items: vec![FunctionCallOutputContentItem::InputText {
+                    text: "first".to_string(),
+                }],
+                pending_tool_call_ids: Vec::new(),
+            }
+        );
+        assert_eq!(
+            second,
+            ExecuteToPendingOutcome::Pending {
+                cell_id: "2".to_string(),
+                content_items: vec![FunctionCallOutputContentItem::InputText {
+                    text: "second".to_string(),
+                }],
+                pending_tool_call_ids: Vec::new(),
+            }
+        );
+
+        for cell_id in ["1", "2"] {
+            let termination = service
+                .wait(WaitRequest {
+                    cell_id: cell_id.to_string(),
+                    yield_time_ms: 1,
+                    terminate: true,
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(
+                termination,
+                WaitOutcome::LiveCell(RuntimeResponse::Terminated {
+                    cell_id: cell_id.to_string(),
+                    content_items: Vec::new(),
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn execute_to_pending_identifies_tool_calls_in_paused_frontier() {
         let service = CodeModeService::new();
 

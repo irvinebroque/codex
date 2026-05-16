@@ -64,30 +64,36 @@ impl RuntimeTerminator {
 
 #[derive(Serialize)]
 struct StartRequest {
+    execution_id: String,
     enabled_tools: Vec<EnabledToolMetadata>,
     stored_values: HashMap<String, JsonValue>,
     tool_call_id: String,
+    source: String,
 }
 
 #[derive(Serialize)]
 struct EventRequest {
+    execution_id: String,
     timeout_ms: u64,
 }
 
 #[derive(Serialize)]
 struct ToolResponseRequest {
+    execution_id: String,
     id: String,
     result: JsonValue,
 }
 
 #[derive(Serialize)]
 struct ToolErrorRequest {
+    execution_id: String,
     id: String,
     error_text: String,
 }
 
 #[derive(Serialize)]
 struct TimeoutFiredRequest {
+    execution_id: String,
     id: u64,
 }
 
@@ -180,7 +186,7 @@ fn run_runtime_inner(
     let temp_dir =
         TempDir::new().map_err(|err| format!("failed to create workerd temp dir: {err}"))?;
     let token = auth_token();
-    write_runtime_files(temp_dir.path(), &request.source, &token)?;
+    write_runtime_files(temp_dir.path(), &token)?;
 
     let client = Client::new();
     let base_url = spawn_and_wait_workerd(
@@ -202,9 +208,11 @@ fn run_runtime_inner(
         &token,
         "start",
         &StartRequest {
+            execution_id: request.cell_id.clone(),
             enabled_tools,
             stored_values: request.stored_values,
             tool_call_id: request.tool_call_id,
+            source: request.source,
         },
     )?;
     if emit_worker_events(events, &context.event_tx, &context.runtime_command_tx) {
@@ -218,6 +226,7 @@ fn run_runtime_inner(
                 &client,
                 &base_url,
                 &token,
+                &request.cell_id,
                 command,
                 &context.event_tx,
                 &context.runtime_command_tx,
@@ -233,6 +242,7 @@ fn run_runtime_inner(
             &token,
             "events",
             &EventRequest {
+                execution_id: request.cell_id.clone(),
                 timeout_ms: EVENT_POLL_TIMEOUT_MS,
             },
         )?;
@@ -259,6 +269,7 @@ fn run_runtime_inner(
                             &client,
                             &base_url,
                             &token,
+                            &request.cell_id,
                             command,
                             &context.event_tx,
                             &context.runtime_command_tx,
@@ -286,6 +297,7 @@ fn handle_runtime_command(
     client: &Client,
     base_url: &str,
     token: &str,
+    execution_id: &str,
     command: RuntimeCommand,
     event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
     runtime_command_tx: &std_mpsc::Sender<RuntimeCommand>,
@@ -297,21 +309,32 @@ fn handle_runtime_command(
             base_url,
             token,
             "tool-response",
-            &ToolResponseRequest { id, result },
+            &ToolResponseRequest {
+                execution_id: execution_id.to_string(),
+                id,
+                result,
+            },
         )?,
         RuntimeCommand::ToolError { id, error_text } => post_json(
             client,
             base_url,
             token,
             "tool-error",
-            &ToolErrorRequest { id, error_text },
+            &ToolErrorRequest {
+                execution_id: execution_id.to_string(),
+                id,
+                error_text,
+            },
         )?,
         RuntimeCommand::TimeoutFired { id } => post_json(
             client,
             base_url,
             token,
             "timeout-fired",
-            &TimeoutFiredRequest { id },
+            &TimeoutFiredRequest {
+                execution_id: execution_id.to_string(),
+                id,
+            },
         )?,
     };
 
