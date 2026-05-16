@@ -17,7 +17,6 @@ async-channel = { workspace = true }
 async-trait = { workspace = true }
 codex-protocol = { workspace = true }
 rand = { workspace = true }
-reqwest = { workspace = true, features = ["blocking", "json"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

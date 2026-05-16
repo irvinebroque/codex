@@ -143,6 +143,13 @@ function serializeOutputText(value) {
   return stringified === undefined ? String(value) : stringified;
 }
 
+function serializeConsoleArg(value) {
+  if (value instanceof Error) {
+    return errorToText(value);
+  }
+  return serializeOutputText(value);
+}
+
 function jsonClone(value) {
   const stringified = JSON.stringify(value);
   if (stringified === undefined) {
@@ -306,6 +313,18 @@ function installGlobals(config) {
   globalThis.exit = () => {
     throw EXIT_SENTINEL;
   };
+
+  const consoleMethods = {};
+  for (const level of ["debug", "log", "info", "warn", "error"]) {
+    consoleMethods[level] = (...args) => {
+      pushEvent({
+        type: "log",
+        level,
+        message: args.map(serializeConsoleArg).join(" "),
+      });
+    };
+  }
+  globalThis.console = Object.freeze(consoleMethods);
 }
 
 function complete(errorText) {
@@ -317,7 +336,7 @@ function complete(errorText) {
   });
 }
 
-function start(config, ctx) {
+function start(config) {
   if (state.started) {
     return;
   }
@@ -329,9 +348,6 @@ __CODEX_USER_SOURCE__
     () => complete(null),
     (error) => complete(error === EXIT_SENTINEL ? null : errorToText(error)),
   );
-  if (ctx && typeof ctx.waitUntil === "function") {
-    ctx.waitUntil(runPromise);
-  }
   return runPromise;
 }
 
@@ -359,9 +375,20 @@ async function fireTimeout(id) {
   await sleep(0);
 }
 
+async function emitPendingAfterQuiescence(delayMs) {
+  await sleep(delayMs);
+  if (!state.completed) {
+    pushEvent({ type: "pending" });
+  }
+}
+
 export class CodexRuntime extends WorkerEntrypoint {
   async start(config) {
-    await start(config, this.ctx);
+    const runPromise = start(config);
+    if (runPromise) {
+      this.ctx.waitUntil(runPromise);
+    }
+    await emitPendingAfterQuiescence(0);
     return null;
   }
 
@@ -371,17 +398,20 @@ export class CodexRuntime extends WorkerEntrypoint {
 
   async toolResponse(id, result) {
     await resolveTool(id, result, false);
-    return await waitForEvents(CONTINUATION_EVENT_TIMEOUT_MS);
+    await emitPendingAfterQuiescence(CONTINUATION_EVENT_TIMEOUT_MS);
+    return null;
   }
 
   async toolError(id, errorText) {
     await resolveTool(id, errorText, true);
-    return await waitForEvents(CONTINUATION_EVENT_TIMEOUT_MS);
+    await emitPendingAfterQuiescence(CONTINUATION_EVENT_TIMEOUT_MS);
+    return null;
   }
 
   async timeoutFired(id) {
     await fireTimeout(id);
-    return await waitForEvents(CONTINUATION_EVENT_TIMEOUT_MS);
+    await emitPendingAfterQuiescence(CONTINUATION_EVENT_TIMEOUT_MS);
+    return null;
   }
 }
 "#;

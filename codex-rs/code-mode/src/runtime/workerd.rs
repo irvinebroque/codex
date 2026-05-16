@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use codex_protocol::ToolName;
 use rand::RngCore;
-use reqwest::blocking::Client;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -26,17 +25,18 @@ use crate::description::EnabledToolMetadata;
 use crate::description::enabled_tool_metadata;
 use crate::response::FunctionCallOutputContentItem;
 
+mod control;
 mod process;
 mod source;
 
+use control::WorkerdControlClient;
+use control::WorkerdExecution;
 use process::WorkerdCommand;
 use process::resolve_workerd_command;
 use process::spawn_and_wait_workerd;
 use process::stop_child;
 use source::write_runtime_files;
 
-const AUTH_HEADER: &str = "x-codex-workerd-token";
-const EVENT_POLL_TIMEOUT_MS: u64 = 25;
 const COMMAND_POLL_TIMEOUT_MS: u64 = 25;
 
 #[derive(Clone)]
@@ -63,18 +63,12 @@ impl RuntimeTerminator {
 }
 
 #[derive(Serialize)]
-struct StartRequest {
+struct CreateWorkerRequest {
     execution_id: String,
     enabled_tools: Vec<EnabledToolMetadata>,
-    stored_values: HashMap<String, JsonValue>,
-    tool_call_id: String,
     source: String,
-}
-
-#[derive(Serialize)]
-struct EventRequest {
-    execution_id: String,
-    timeout_ms: u64,
+    tool_call_id: String,
+    stored_values: HashMap<String, JsonValue>,
 }
 
 #[derive(Serialize)]
@@ -100,8 +94,13 @@ struct TimeoutFiredRequest {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WorkerEvent {
+    Pending,
     ContentItem {
         item: FunctionCallOutputContentItem,
+    },
+    Log {
+        level: String,
+        message: String,
     },
     YieldRequested,
     ToolCall {
@@ -188,202 +187,157 @@ fn run_runtime_inner(
     let token = auth_token();
     write_runtime_files(temp_dir.path(), &token)?;
 
-    let client = Client::new();
-    let base_url = spawn_and_wait_workerd(
-        &workerd,
-        temp_dir.path(),
-        &client,
-        Arc::clone(&context.child_slot),
-    )?;
-    let _ = context.event_tx.send(RuntimeEvent::Started);
-
+    let address =
+        spawn_and_wait_workerd(&workerd, temp_dir.path(), Arc::clone(&context.child_slot))?;
+    let client = WorkerdControlClient::connect(&address, token)?;
+    let execution_id = request.cell_id.clone();
     let enabled_tools = request
         .enabled_tools
         .iter()
         .map(enabled_tool_metadata)
         .collect::<Vec<_>>();
-    let events = post_json(
-        &client,
-        &base_url,
-        &token,
-        "start",
-        &StartRequest {
-            execution_id: request.cell_id.clone(),
-            enabled_tools,
-            stored_values: request.stored_values,
-            tool_call_id: request.tool_call_id,
-            source: request.source,
-        },
-    )?;
-    if emit_worker_events(events, &context.event_tx, &context.runtime_command_tx) {
-        return Ok(());
-    }
 
-    let mut pending_announced = false;
+    let execution = client.create_worker(&CreateWorkerRequest {
+        execution_id: execution_id.clone(),
+        enabled_tools,
+        source: request.source,
+        tool_call_id: request.tool_call_id,
+        stored_values: request.stored_values,
+    })?;
+    execution.execute()?;
+    let worker_event_rx = spawn_event_stream_reader(execution.clone())?;
+    let _ = context.event_tx.send(RuntimeEvent::Started);
+
     loop {
         while let Ok(command) = context.command_rx.try_recv() {
-            if handle_runtime_command(
-                &client,
-                &base_url,
-                &token,
-                &request.cell_id,
-                command,
-                &context.event_tx,
-                &context.runtime_command_tx,
-            )? {
+            if handle_runtime_command(&execution, &execution_id, command)? {
                 return Ok(());
             }
-            pending_announced = false;
         }
 
-        let events = post_json(
-            &client,
-            &base_url,
-            &token,
-            "events",
-            &EventRequest {
-                execution_id: request.cell_id.clone(),
-                timeout_ms: EVENT_POLL_TIMEOUT_MS,
-            },
-        )?;
-        if !events.is_empty() {
-            pending_announced = false;
-        }
-        if emit_worker_events(events, &context.event_tx, &context.runtime_command_tx) {
-            return Ok(());
-        }
-
-        if !pending_announced {
-            let _ = context.event_tx.send(RuntimeEvent::Pending);
-            pending_announced = true;
-        }
-
-        match context.pending_mode {
-            PendingRuntimeMode::Continue => {
-                match context
-                    .command_rx
-                    .recv_timeout(Duration::from_millis(COMMAND_POLL_TIMEOUT_MS))
-                {
-                    Ok(command) => {
-                        if handle_runtime_command(
-                            &client,
-                            &base_url,
-                            &token,
-                            &request.cell_id,
-                            command,
-                            &context.event_tx,
-                            &context.runtime_command_tx,
-                        )? {
-                            return Ok(());
-                        }
-                        pending_announced = false;
+        match worker_event_rx.recv_timeout(Duration::from_millis(COMMAND_POLL_TIMEOUT_MS)) {
+            Ok(Ok(event)) => {
+                let pending = matches!(event, WorkerEvent::Pending);
+                if emit_worker_event(event, &context.event_tx, &context.runtime_command_tx) {
+                    return Ok(());
+                }
+                if pending && context.pending_mode == PendingRuntimeMode::PauseUntilResumed {
+                    match context.control_rx.recv().ok() {
+                        Some(RuntimeControlCommand::Resume) => {}
+                        Some(RuntimeControlCommand::Terminate) | None => return Ok(()),
                     }
-                    Err(std_mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std_mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 }
             }
-            PendingRuntimeMode::PauseUntilResumed => match context.control_rx.recv().ok() {
-                Some(RuntimeControlCommand::Resume) => {
-                    pending_announced = false;
-                }
-                Some(RuntimeControlCommand::Terminate) => return Ok(()),
-                None => return Ok(()),
-            },
+            Ok(Err(error)) => return Err(error),
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("workerd event stream ended unexpectedly".to_string());
+            }
         }
     }
+}
+
+fn spawn_event_stream_reader(
+    execution: WorkerdExecution,
+) -> Result<std_mpsc::Receiver<Result<WorkerEvent, String>>, String> {
+    let mut stream = execution.events()?;
+    let (event_tx, event_rx) = std_mpsc::channel();
+    thread::spawn(move || {
+        loop {
+            match stream.next_json::<WorkerEvent>() {
+                Ok(Some(event)) => {
+                    if event_tx.send(Ok(event)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = event_tx.send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
+    Ok(event_rx)
 }
 
 fn handle_runtime_command(
-    client: &Client,
-    base_url: &str,
-    token: &str,
+    execution: &WorkerdExecution,
     execution_id: &str,
     command: RuntimeCommand,
-    event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
-    runtime_command_tx: &std_mpsc::Sender<RuntimeCommand>,
 ) -> Result<bool, String> {
-    let events = match command {
+    match command {
         RuntimeCommand::Terminate => return Ok(true),
-        RuntimeCommand::ToolResponse { id, result } => post_json(
-            client,
-            base_url,
-            token,
-            "tool-response",
-            &ToolResponseRequest {
+        RuntimeCommand::ToolResponse { id, result } => {
+            execution.tool_response(&ToolResponseRequest {
                 execution_id: execution_id.to_string(),
                 id,
                 result,
-            },
-        )?,
-        RuntimeCommand::ToolError { id, error_text } => post_json(
-            client,
-            base_url,
-            token,
-            "tool-error",
-            &ToolErrorRequest {
+            })?
+        }
+        RuntimeCommand::ToolError { id, error_text } => {
+            execution.tool_error(&ToolErrorRequest {
                 execution_id: execution_id.to_string(),
                 id,
                 error_text,
-            },
-        )?,
-        RuntimeCommand::TimeoutFired { id } => post_json(
-            client,
-            base_url,
-            token,
-            "timeout-fired",
-            &TimeoutFiredRequest {
-                execution_id: execution_id.to_string(),
-                id,
-            },
-        )?,
-    };
+            })?
+        }
+        RuntimeCommand::TimeoutFired { id } => execution.timeout_fired(&TimeoutFiredRequest {
+            execution_id: execution_id.to_string(),
+            id,
+        })?,
+    }
 
-    Ok(emit_worker_events(events, event_tx, runtime_command_tx))
+    Ok(false)
 }
 
-fn emit_worker_events(
-    events: Vec<WorkerEvent>,
+fn emit_worker_event(
+    event: WorkerEvent,
     event_tx: &mpsc::UnboundedSender<RuntimeEvent>,
     runtime_command_tx: &std_mpsc::Sender<RuntimeCommand>,
 ) -> bool {
-    for event in events {
-        match event {
-            WorkerEvent::ContentItem { item } => {
-                let _ = event_tx.send(RuntimeEvent::ContentItem(item));
-            }
-            WorkerEvent::YieldRequested => {
-                let _ = event_tx.send(RuntimeEvent::YieldRequested);
-            }
-            WorkerEvent::ToolCall {
+    match event {
+        WorkerEvent::Pending => {
+            let _ = event_tx.send(RuntimeEvent::Pending);
+        }
+        WorkerEvent::ContentItem { item } => {
+            let _ = event_tx.send(RuntimeEvent::ContentItem(item));
+        }
+        WorkerEvent::Log { level, message } => {
+            tracing::debug!(level, message, "workerd runtime log");
+        }
+        WorkerEvent::YieldRequested => {
+            let _ = event_tx.send(RuntimeEvent::YieldRequested);
+        }
+        WorkerEvent::ToolCall {
+            id,
+            name,
+            kind,
+            input,
+        } => {
+            let _ = event_tx.send(RuntimeEvent::ToolCall {
                 id,
                 name,
                 kind,
                 input,
-            } => {
-                let _ = event_tx.send(RuntimeEvent::ToolCall {
-                    id,
-                    name,
-                    kind,
-                    input,
-                });
-            }
-            WorkerEvent::Notify { call_id, text } => {
-                let _ = event_tx.send(RuntimeEvent::Notify { call_id, text });
-            }
-            WorkerEvent::SetTimeout { id, delay_ms } => {
-                let runtime_command_tx = runtime_command_tx.clone();
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(delay_ms));
-                    let _ = runtime_command_tx.send(RuntimeCommand::TimeoutFired { id });
-                });
-            }
-            WorkerEvent::Result {
-                stored_values,
-                error_text,
-            } => {
-                send_result(event_tx, stored_values, error_text);
-                return true;
-            }
+            });
+        }
+        WorkerEvent::Notify { call_id, text } => {
+            let _ = event_tx.send(RuntimeEvent::Notify { call_id, text });
+        }
+        WorkerEvent::SetTimeout { id, delay_ms } => {
+            let runtime_command_tx = runtime_command_tx.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(delay_ms));
+                let _ = runtime_command_tx.send(RuntimeCommand::TimeoutFired { id });
+            });
+        }
+        WorkerEvent::Result {
+            stored_values,
+            error_text,
+        } => {
+            send_result(event_tx, stored_values, error_text);
+            return true;
         }
     }
     false
@@ -408,30 +362,4 @@ fn auth_token() -> String {
         let _ = write!(token, "{byte:02x}");
     }
     token
-}
-
-fn post_json<T: Serialize>(
-    client: &Client,
-    base_url: &str,
-    token: &str,
-    path: &str,
-    body: &T,
-) -> Result<Vec<WorkerEvent>, String> {
-    let url = format!("{base_url}/{path}");
-    let response = client
-        .post(url)
-        .header(AUTH_HEADER, token)
-        .json(body)
-        .send()
-        .map_err(|err| format!("workerd control request `{path}` failed: {err}"))?;
-    let status = response.status();
-    if !status.is_success() {
-        let text = response.text().unwrap_or_else(|err| err.to_string());
-        return Err(format!(
-            "workerd control request `{path}` returned {status}: {text}"
-        ));
-    }
-    response
-        .json::<Vec<WorkerEvent>>()
-        .map_err(|err| format!("workerd control response `{path}` was invalid: {err}"))
 }

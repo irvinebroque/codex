@@ -436,6 +436,31 @@ jobs:
           apple-notarization-key-id: ${{ secrets.APPLE_NOTARIZATION_KEY_ID }}
           apple-notarization-issuer-id: ${{ secrets.APPLE_NOTARIZATION_ISSUER_ID }}
 
+      - name: Fetch workerd runtime
+        if: ${{ runner.os != 'macOS' || env.SIGN_MACOS == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          target="${{ matrix.target }}"
+          vendor_root="${RUNNER_TEMP}/codex-workerd-${target}"
+          python3 "${GITHUB_WORKSPACE}/codex-cli/scripts/install_native_deps.py" \
+            --component workerd \
+            --target "$target" \
+            "$vendor_root"
+
+          workerd_name="workerd"
+          if [[ "$target" == *windows* ]]; then
+            workerd_name="workerd.exe"
+          fi
+
+          workerd_path="${vendor_root}/vendor/${target}/codex-resources/${workerd_name}"
+          if [[ ! -f "$workerd_path" ]]; then
+            echo "workerd runtime not found at ${workerd_path}"
+            exit 1
+          fi
+          echo "CODEX_WORKERD_RESOURCE=$workerd_path" >> "$GITHUB_ENV"
+
       - if: ${{ runner.os == 'macOS' && matrix.build_dmg == 'true' && env.SIGN_MACOS == 'true' }}
         name: Build macOS dmg
         shell: bash
@@ -462,6 +487,14 @@ jobs:
             fi
             ditto "${binary_path}" "${dmg_root}/${binary}"
           done
+
+          if [[ -z "${CODEX_WORKERD_RESOURCE:-}" || ! -f "${CODEX_WORKERD_RESOURCE}" ]]; then
+            echo "workerd runtime not found at CODEX_WORKERD_RESOURCE=${CODEX_WORKERD_RESOURCE:-}"
+            exit 1
+          fi
+          mkdir -p "${dmg_root}/codex-resources"
+          ditto "${CODEX_WORKERD_RESOURCE}" "${dmg_root}/codex-resources/workerd"
+          chmod 0755 "${dmg_root}/codex-resources/workerd"
 
           rm -f "$dmg_path"
           hdiutil create \
@@ -493,6 +526,8 @@ jobs:
         if: ${{ runner.os != 'macOS' || env.SIGN_MACOS == 'true' }}
         shell: bash
         run: |
+          set -euo pipefail
+
           dest="dist/${{ matrix.target }}"
           mkdir -p "$dest"
 
@@ -504,15 +539,35 @@ jobs:
             fi
           done
 
-          if [[ "${{ matrix.target }}" == *linux* && "${{ matrix.bundle }}" == "primary" ]]; then
+          if [[ -z "${CODEX_WORKERD_RESOURCE:-}" || ! -f "${CODEX_WORKERD_RESOURCE}" ]]; then
+            echo "workerd runtime not found at CODEX_WORKERD_RESOURCE=${CODEX_WORKERD_RESOURCE:-}"
+            exit 1
+          fi
+
+          if [[ " ${{ matrix.binaries }} " == *" codex "* ]]; then
             bundle_root="${RUNNER_TEMP}/codex-${{ matrix.target }}-bundle"
             rm -rf "$bundle_root"
             mkdir -p "$bundle_root/codex-resources"
             cp "$dest/codex-${{ matrix.target }}" "$bundle_root/codex"
-            cp "$dest/bwrap-${{ matrix.target }}" "$bundle_root/codex-resources/bwrap"
-            chmod 0755 "$bundle_root/codex" "$bundle_root/codex-resources/bwrap"
-            tar -C "$bundle_root" -cf - codex codex-resources/bwrap |
+            cp "$CODEX_WORKERD_RESOURCE" "$bundle_root/codex-resources/workerd"
+            chmod 0755 "$bundle_root/codex" "$bundle_root/codex-resources/workerd"
+            if [[ "${{ matrix.target }}" == *linux* && "${{ matrix.bundle }}" == "primary" ]]; then
+              cp "$dest/bwrap-${{ matrix.target }}" "$bundle_root/codex-resources/bwrap"
+              chmod 0755 "$bundle_root/codex-resources/bwrap"
+            fi
+            tar -C "$bundle_root" -cf - codex codex-resources |
               zstd -T0 -19 -o "$dest/codex-${{ matrix.target }}-bundle.tar.zst"
+          fi
+
+          if [[ " ${{ matrix.binaries }} " == *" codex-app-server "* ]]; then
+            bundle_root="${RUNNER_TEMP}/codex-app-server-${{ matrix.target }}-bundle"
+            rm -rf "$bundle_root"
+            mkdir -p "$bundle_root/codex-resources"
+            cp "$dest/codex-app-server-${{ matrix.target }}" "$bundle_root/codex-app-server"
+            cp "$CODEX_WORKERD_RESOURCE" "$bundle_root/codex-resources/workerd"
+            chmod 0755 "$bundle_root/codex-app-server" "$bundle_root/codex-resources/workerd"
+            tar -C "$bundle_root" -cf - codex-app-server codex-resources |
+              zstd -T0 -19 -o "$dest/codex-app-server-${{ matrix.target }}-bundle.tar.zst"
           fi
 
           if [[ "${{ matrix.build_dmg }}" == "true" ]]; then
@@ -558,6 +613,8 @@ jobs:
             "${GITHUB_WORKSPACE}/codex-rs/target/${{ matrix.target }}/release/codex"
             --codex-version "${GITHUB_REF_NAME}"
             --platform-tag "$platform_tag"
+            --resource-binary
+            "$CODEX_WORKERD_RESOURCE"
           )
           if [[ "${{ matrix.target }}" == *linux* ]]; then
             # Keep bwrap in the runtime wheel so Linux sandbox fallback behavior
@@ -783,6 +840,59 @@ jobs:
             cp "$dmg_source" "$dest/$dmg_name"
           fi
 
+      - name: Fetch workerd runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          target="${{ matrix.target }}"
+          vendor_root="${RUNNER_TEMP}/codex-workerd-${target}"
+          python3 "${GITHUB_WORKSPACE}/codex-cli/scripts/install_native_deps.py" \
+            --component workerd \
+            --target "$target" \
+            "$vendor_root"
+
+          workerd_path="${vendor_root}/vendor/${target}/codex-resources/workerd"
+          if [[ ! -f "$workerd_path" ]]; then
+            echo "workerd runtime not found at ${workerd_path}"
+            exit 1
+          fi
+          echo "CODEX_WORKERD_RESOURCE=$workerd_path" >> "$GITHUB_ENV"
+
+      - name: Stage workerd release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          target="${{ matrix.target }}"
+          dest="dist/${target}"
+          if [[ -z "${CODEX_WORKERD_RESOURCE:-}" || ! -f "${CODEX_WORKERD_RESOURCE}" ]]; then
+            echo "workerd runtime not found at CODEX_WORKERD_RESOURCE=${CODEX_WORKERD_RESOURCE:-}"
+            exit 1
+          fi
+
+          if [[ " ${{ matrix.binaries }} " == *" codex "* ]]; then
+            bundle_root="${RUNNER_TEMP}/codex-${target}-bundle"
+            rm -rf "$bundle_root"
+            mkdir -p "$bundle_root/codex-resources"
+            cp "$dest/codex-${target}" "$bundle_root/codex"
+            cp "$CODEX_WORKERD_RESOURCE" "$bundle_root/codex-resources/workerd"
+            chmod 0755 "$bundle_root/codex" "$bundle_root/codex-resources/workerd"
+            tar -C "$bundle_root" -cf - codex codex-resources |
+              zstd -T0 -19 -o "$dest/codex-${target}-bundle.tar.zst"
+          fi
+
+          if [[ " ${{ matrix.binaries }} " == *" codex-app-server "* ]]; then
+            bundle_root="${RUNNER_TEMP}/codex-app-server-${target}-bundle"
+            rm -rf "$bundle_root"
+            mkdir -p "$bundle_root/codex-resources"
+            cp "$dest/codex-app-server-${target}" "$bundle_root/codex-app-server"
+            cp "$CODEX_WORKERD_RESOURCE" "$bundle_root/codex-resources/workerd"
+            chmod 0755 "$bundle_root/codex-app-server" "$bundle_root/codex-resources/workerd"
+            tar -C "$bundle_root" -cf - codex-app-server codex-resources |
+              zstd -T0 -19 -o "$dest/codex-app-server-${target}-bundle.tar.zst"
+          fi
+
       - name: Build Python runtime wheel
         if: ${{ matrix.bundle == 'primary' }}
         shell: bash
@@ -813,7 +923,8 @@ jobs:
             "$stage_dir" \
             "${GITHUB_WORKSPACE}/codex-rs/dist/${{ matrix.target }}/codex-${{ matrix.target }}" \
             --codex-version "${GITHUB_REF_NAME}" \
-            --platform-tag "$platform_tag"
+            --platform-tag "$platform_tag" \
+            --resource-binary "$CODEX_WORKERD_RESOURCE"
           "${RUNNER_TEMP}/python-runtime-build-venv/bin/python" -m build --wheel --outdir "$wheel_dir" "$stage_dir"
 
       - name: Upload Python runtime wheel
@@ -1169,6 +1280,32 @@ jobs:
             --package codex \
             --package codex-responses-api-proxy \
             --package codex-sdk
+
+      - name: Verify workerd in npm platform packages
+        if: ${{ env.SIGN_MACOS == 'true' }}
+        env:
+          RELEASE_VERSION: ${{ steps.release_name.outputs.name }}
+        run: |
+          set -euo pipefail
+
+          for tarball in dist/npm/codex-npm-*-"${RELEASE_VERSION}".tgz; do
+            case "$(basename "$tarball")" in
+              codex-npm-win32-*-"${RELEASE_VERSION}".tgz)
+                workerd_name="workerd.exe"
+                ;;
+              codex-npm-linux-*-"${RELEASE_VERSION}".tgz|codex-npm-darwin-*-"${RELEASE_VERSION}".tgz)
+                workerd_name="workerd"
+                ;;
+              *)
+                continue
+                ;;
+            esac
+
+            if ! tar -tzf "$tarball" | grep -q "/codex-resources/${workerd_name}$"; then
+              echo "Missing ${workerd_name} in ${tarball}"
+              exit 1
+            fi
+          done
 
       - name: Stage installer scripts
         if: ${{ env.SIGN_MACOS == 'true' }}

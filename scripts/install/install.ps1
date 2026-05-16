@@ -681,6 +681,11 @@ try {
                 Copy-Item -LiteralPath (Join-Path $vendorRoot $relativeSource) -Destination (Join-Path $stagingDir $copyMap[$relativeSource])
             }
 
+            $workerdSource = Join-Path $vendorRoot "codex-resources/workerd.exe"
+            if (Test-Path -LiteralPath $workerdSource -PathType Leaf) {
+                Copy-Item -LiteralPath $workerdSource -Destination (Join-Path $stagingDir "codex-resources\workerd.exe")
+            }
+
             if (Test-Path -LiteralPath $releaseDir) {
                 Remove-Item -LiteralPath $releaseDir -Recurse -Force
             }

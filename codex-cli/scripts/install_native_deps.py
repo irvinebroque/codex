@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install Codex native binaries (Rust CLI, bwrap, and ripgrep helpers)."""
+"""Install Codex native binaries (Rust CLI, helpers, ripgrep, and workerd)."""
 
 import argparse
 from contextlib import contextmanager
@@ -23,6 +23,7 @@ CODEX_CLI_ROOT = SCRIPT_DIR.parent
 DEFAULT_WORKFLOW_URL = "https://github.com/openai/codex/actions/runs/17952349351"  # rust-v0.40.0
 VENDOR_DIR_NAME = "vendor"
 RG_MANIFEST = CODEX_CLI_ROOT / "bin" / "rg"
+WORKERD_NPM_VERSION = "1.20260507.1"
 BINARY_TARGETS = (
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",
@@ -85,6 +86,16 @@ RG_TARGET_PLATFORM_PAIRS: list[tuple[str, str]] = [
 ]
 RG_TARGET_TO_PLATFORM = {target: platform for target, platform in RG_TARGET_PLATFORM_PAIRS}
 DEFAULT_RG_TARGETS = [target for target, _ in RG_TARGET_PLATFORM_PAIRS]
+WORKERD_TARGET_PACKAGES = {
+    "x86_64-unknown-linux-musl": "@cloudflare/workerd-linux-64",
+    "aarch64-unknown-linux-musl": "@cloudflare/workerd-linux-arm64",
+    "x86_64-apple-darwin": "@cloudflare/workerd-darwin-64",
+    "aarch64-apple-darwin": "@cloudflare/workerd-darwin-arm64",
+    "x86_64-pc-windows-msvc": "@cloudflare/workerd-windows-64",
+    # Cloudflare does not publish a Windows ARM64 workerd package for this
+    # version. Windows ARM can run the x64 binary through OS emulation.
+    "aarch64-pc-windows-msvc": "@cloudflare/workerd-windows-64",
+}
 
 # urllib.request.urlopen() defaults to no timeout (can hang indefinitely), which is painful in CI.
 DOWNLOAD_TIMEOUT_SECS = 60
@@ -139,12 +150,19 @@ def parse_args() -> argparse.Namespace:
         "--component",
         dest="components",
         action="append",
-        choices=tuple(list(BINARY_COMPONENTS) + ["rg"]),
+        choices=tuple(list(BINARY_COMPONENTS) + ["rg", "workerd"]),
         help=(
             "Limit installation to the specified components."
             " May be repeated. Defaults to bwrap, codex, codex-windows-sandbox-setup,"
-            " codex-command-runner, and rg."
+            " codex-command-runner, rg, and workerd."
         ),
+    )
+    parser.add_argument(
+        "--target",
+        dest="targets",
+        action="append",
+        choices=BINARY_TARGETS,
+        help="Limit installation to one target triple. May be repeated.",
     )
     parser.add_argument(
         "root",
@@ -171,29 +189,41 @@ def main() -> int:
         "codex-windows-sandbox-setup",
         "codex-command-runner",
         "rg",
+        "workerd",
     ]
+    targets = args.targets or list(BINARY_TARGETS)
 
     workflow_url = (args.workflow_url or DEFAULT_WORKFLOW_URL).strip()
     if not workflow_url:
         workflow_url = DEFAULT_WORKFLOW_URL
 
-    workflow_id = workflow_url.rstrip("/").split("/")[-1]
-    print(f"Downloading native artifacts from workflow {workflow_id}...")
+    artifact_components = [
+        BINARY_COMPONENTS[name] for name in components if name in BINARY_COMPONENTS
+    ]
 
-    with _gha_group(f"Download native artifacts from workflow {workflow_id}"):
+    if artifact_components:
+        workflow_id = workflow_url.rstrip("/").split("/")[-1]
+        print(f"Downloading native artifacts from workflow {workflow_id}...")
         with tempfile.TemporaryDirectory(prefix="codex-native-artifacts-") as artifacts_dir_str:
             artifacts_dir = Path(artifacts_dir_str)
-            _download_artifacts(workflow_id, artifacts_dir)
+            with _gha_group(f"Download native artifacts from workflow {workflow_id}"):
+                _download_artifacts(workflow_id, artifacts_dir)
             install_binary_components(
                 artifacts_dir,
                 vendor_dir,
-                [BINARY_COMPONENTS[name] for name in components if name in BINARY_COMPONENTS],
+                artifact_components,
+                targets,
             )
 
     if "rg" in components:
         with _gha_group("Fetch ripgrep binaries"):
             print("Fetching ripgrep binaries...")
-            fetch_rg(vendor_dir, DEFAULT_RG_TARGETS, manifest_path=RG_MANIFEST)
+            fetch_rg(vendor_dir, targets, manifest_path=RG_MANIFEST)
+
+    if "workerd" in components:
+        with _gha_group("Fetch workerd binaries"):
+            print("Fetching workerd binaries...")
+            fetch_workerd(vendor_dir, targets)
 
     print(f"Installed native dependencies into {vendor_dir}")
     return 0
@@ -285,12 +315,19 @@ def install_binary_components(
     artifacts_dir: Path,
     vendor_dir: Path,
     selected_components: Sequence[BinaryComponent],
+    targets: Sequence[str],
 ) -> None:
     if not selected_components:
         return
 
     for component in selected_components:
-        component_targets = list(component.targets or BINARY_TARGETS)
+        component_targets = [
+            target
+            for target in targets
+            if component.targets is None or target in component.targets
+        ]
+        if not component_targets:
+            continue
 
         print(
             f"Installing {component.binary_basename} binaries for targets: "
@@ -343,6 +380,82 @@ def _archive_name_for_target(artifact_prefix: str, target: str) -> str:
     if "windows" in target:
         return f"{artifact_prefix}-{target}.exe.zst"
     return f"{artifact_prefix}-{target}.zst"
+
+
+def fetch_workerd(
+    vendor_dir: Path,
+    targets: Sequence[str] | None = None,
+    *,
+    version: str = WORKERD_NPM_VERSION,
+) -> list[Path]:
+    if targets is None:
+        targets = BINARY_TARGETS
+
+    targets = list(targets)
+    if not targets:
+        return []
+
+    results: dict[str, Path] = {}
+    max_workers = min(len(targets), max(1, (os.cpu_count() or 1)))
+
+    print("Installing workerd binaries for targets: " + ", ".join(targets))
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        future_map = {
+            executor.submit(_fetch_single_workerd, vendor_dir, target, version): target
+            for target in targets
+        }
+
+        for future in as_completed(future_map):
+            target = future_map[future]
+            try:
+                results[target] = future.result()
+            except Exception as exc:
+                _gha_error(
+                    title="workerd install failed",
+                    message=f"target={target} version={version} error={exc!r}",
+                )
+                raise RuntimeError(f"Failed to install workerd for target {target}.") from exc
+            print(f"  installed workerd for {target}")
+
+    return [results[target] for target in targets]
+
+
+def _fetch_single_workerd(vendor_dir: Path, target: str, version: str) -> Path:
+    package_name = WORKERD_TARGET_PACKAGES.get(target)
+    if package_name is None:
+        raise ValueError(f"Unsupported workerd target '{target}'.")
+
+    package_basename = package_name.rsplit("/", 1)[-1]
+    url = f"https://registry.npmjs.org/{package_name}/-/{package_basename}-{version}.tgz"
+    is_windows = "windows" in target
+    binary_name = "workerd.exe" if is_windows else "workerd"
+    archive_member = f"package/bin/{binary_name}"
+
+    dest_dir = vendor_dir / target / "codex-resources"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / binary_name
+
+    with tempfile.TemporaryDirectory(prefix="codex-workerd-") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        archive_path = tmp_dir / f"{package_basename}-{version}.tgz"
+        print(f"  downloading workerd for {target} from {url}", flush=True)
+        _download_file(url, archive_path)
+
+        with tarfile.open(archive_path, "r:gz") as tar:
+            member = tar.extractfile(archive_member)
+            if member is None:
+                raise RuntimeError(
+                    f"Entry '{archive_member}' not found in archive {archive_path}."
+                )
+            dest.unlink(missing_ok=True)
+            with open(dest, "wb") as out:
+                shutil.copyfileobj(member, out)
+
+    if not is_windows:
+        dest.chmod(0o755)
+
+    return dest
 
 
 def _fetch_single_rg(

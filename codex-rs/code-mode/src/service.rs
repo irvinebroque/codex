@@ -1186,12 +1186,12 @@ text("done");
     }
 
     #[tokio::test]
-    async fn workerd_console_is_not_exposed_on_global_this() {
+    async fn workerd_console_is_exposed_as_log_sink() {
         let service = CodeModeService::new();
 
         let response = service
             .execute(ExecuteRequest {
-                source: r#"text(String(Object.hasOwn(globalThis, "console")));"#.to_string(),
+                source: r#"console.log("debug-only"); text(typeof console.log);"#.to_string(),
                 yield_time_ms: None,
                 ..execute_request("")
             })
@@ -1203,7 +1203,7 @@ text("done");
             RuntimeResponse::Result {
                 cell_id: "1".to_string(),
                 content_items: vec![FunctionCallOutputContentItem::InputText {
-                    text: "false".to_string(),
+                    text: "function".to_string(),
                 }],
                 stored_values: HashMap::new(),
                 error_text: None,

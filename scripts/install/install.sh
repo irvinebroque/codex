@@ -600,6 +600,10 @@ install_release() {
     cp "$vendor_root/codex-resources/bwrap" "$stage_release/codex-resources/bwrap"
     chmod 0755 "$stage_release/codex-resources/bwrap"
   fi
+  if [ -f "$vendor_root/codex-resources/workerd" ]; then
+    cp "$vendor_root/codex-resources/workerd" "$stage_release/codex-resources/workerd"
+    chmod 0755 "$stage_release/codex-resources/workerd"
+  fi
 
   if [ -e "$release_dir" ] || [ -L "$release_dir" ]; then
     rm -rf "$release_dir"

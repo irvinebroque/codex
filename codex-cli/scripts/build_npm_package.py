@@ -15,7 +15,6 @@ REPO_ROOT = CODEX_CLI_ROOT.parent
 RESPONSES_API_PROXY_NPM_ROOT = REPO_ROOT / "codex-rs" / "responses-api-proxy" / "npm"
 CODEX_SDK_ROOT = REPO_ROOT / "sdk" / "typescript"
 CODEX_NPM_NAME = "@openai/codex"
-WORKERD_NPM_VERSION = "1.20260507.1"
 
 # `npm_name` is the local optional-dependency alias consumed by `bin/codex.js`.
 # The underlying package published to npm is always `@openai/codex`.
@@ -70,12 +69,24 @@ PACKAGE_EXPANSIONS: dict[str, list[str]] = {
 
 PACKAGE_NATIVE_COMPONENTS: dict[str, list[str]] = {
     "codex": [],
-    "codex-linux-x64": ["bwrap", "codex", "rg"],
-    "codex-linux-arm64": ["bwrap", "codex", "rg"],
-    "codex-darwin-x64": ["codex", "rg"],
-    "codex-darwin-arm64": ["codex", "rg"],
-    "codex-win32-x64": ["codex", "rg", "codex-windows-sandbox-setup", "codex-command-runner"],
-    "codex-win32-arm64": ["codex", "rg", "codex-windows-sandbox-setup", "codex-command-runner"],
+    "codex-linux-x64": ["bwrap", "codex", "rg", "workerd"],
+    "codex-linux-arm64": ["bwrap", "codex", "rg", "workerd"],
+    "codex-darwin-x64": ["codex", "rg", "workerd"],
+    "codex-darwin-arm64": ["codex", "rg", "workerd"],
+    "codex-win32-x64": [
+        "codex",
+        "rg",
+        "codex-windows-sandbox-setup",
+        "codex-command-runner",
+        "workerd",
+    ],
+    "codex-win32-arm64": [
+        "codex",
+        "rg",
+        "codex-windows-sandbox-setup",
+        "codex-command-runner",
+        "workerd",
+    ],
     "codex-responses-api-proxy": ["codex-responses-api-proxy"],
     "codex-sdk": [],
 }
@@ -94,6 +105,7 @@ COMPONENT_DEST_DIR: dict[str, str] = {
     "codex-windows-sandbox-setup": "codex",
     "codex-command-runner": "codex",
     "rg": "path",
+    "workerd": "codex-resources",
 }
 
 
@@ -324,10 +336,7 @@ def stage_sources(staging_dir: Path, version: str, package: str) -> None:
             for platform_package in PACKAGE_EXPANSIONS["codex"]
             if platform_package != "codex"
         }
-        package_json["optionalDependencies"] = {
-            "workerd": WORKERD_NPM_VERSION,
-            **platform_optional_dependencies,
-        }
+        package_json["optionalDependencies"] = platform_optional_dependencies
 
     elif package == "codex-sdk":
         scripts = package_json.get("scripts")

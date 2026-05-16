@@ -3,11 +3,11 @@
     "codex": {
       "platforms": {
         "macos-aarch64": {
-          "regex": "^codex-aarch64-apple-darwin\\.zst$",
+          "regex": "^codex-aarch64-apple-darwin-bundle\\.tar\\.zst$",
           "path": "codex"
         },
         "macos-x86_64": {
-          "regex": "^codex-x86_64-apple-darwin\\.zst$",
+          "regex": "^codex-x86_64-apple-darwin-bundle\\.tar\\.zst$",
           "path": "codex"
         },
         "linux-x86_64": {
@@ -19,11 +19,11 @@
           "path": "codex"
         },
         "windows-x86_64": {
-          "regex": "^codex-x86_64-pc-windows-msvc\\.exe\\.zst$",
+          "regex": "^codex-x86_64-pc-windows-msvc-bundle\\.tar\\.zst$",
           "path": "codex.exe"
         },
         "windows-aarch64": {
-          "regex": "^codex-aarch64-pc-windows-msvc\\.exe\\.zst$",
+          "regex": "^codex-aarch64-pc-windows-msvc-bundle\\.tar\\.zst$",
           "path": "codex.exe"
         }
       }
@@ -31,27 +31,27 @@
     "codex-app-server": {
       "platforms": {
         "macos-aarch64": {
-          "regex": "^codex-app-server-aarch64-apple-darwin\\.zst$",
+          "regex": "^codex-app-server-aarch64-apple-darwin-bundle\\.tar\\.zst$",
           "path": "codex-app-server"
         },
         "macos-x86_64": {
-          "regex": "^codex-app-server-x86_64-apple-darwin\\.zst$",
+          "regex": "^codex-app-server-x86_64-apple-darwin-bundle\\.tar\\.zst$",
           "path": "codex-app-server"
         },
         "linux-x86_64": {
-          "regex": "^codex-app-server-x86_64-unknown-linux-musl\\.zst$",
+          "regex": "^codex-app-server-x86_64-unknown-linux-musl-bundle\\.tar\\.zst$",
           "path": "codex-app-server"
         },
         "linux-aarch64": {
-          "regex": "^codex-app-server-aarch64-unknown-linux-musl\\.zst$",
+          "regex": "^codex-app-server-aarch64-unknown-linux-musl-bundle\\.tar\\.zst$",
           "path": "codex-app-server"
         },
         "windows-x86_64": {
-          "regex": "^codex-app-server-x86_64-pc-windows-msvc\\.exe\\.zst$",
+          "regex": "^codex-app-server-x86_64-pc-windows-msvc-bundle\\.tar\\.zst$",
           "path": "codex-app-server.exe"
         },
         "windows-aarch64": {
-          "regex": "^codex-app-server-aarch64-pc-windows-msvc\\.exe\\.zst$",
+          "regex": "^codex-app-server-aarch64-pc-windows-msvc-bundle\\.tar\\.zst$",
           "path": "codex-app-server.exe"
         }
       }
